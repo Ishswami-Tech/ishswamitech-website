@@ -24,6 +24,9 @@ type PaymentBridgePayload = {
   paymentSessionId?: string;
   razorpayKeyId?: string;
   paymentIntentId?: string;
+  /** "app" when the mobile app opened the bridge: the result goes back to the app, not to the website. */
+  returnTo?: string;
+  handoffToken?: string;
 };
 
 type PaymentIntentRecord = Record<string, unknown>;
@@ -193,6 +196,35 @@ function buildCallbackRedirectUrl(
 
 
 
+/**
+ * The mobile app's return link. It is fixed here and never read from the request, so the bridge
+ * cannot be used to redirect to an arbitrary address.
+ */
+const MOBILE_APP_CALLBACK_URL = "healthcaremobile://payment/callback";
+
+function isMobileAppReturn(payload: PaymentBridgePayload | null | undefined): boolean {
+  return String(payload?.returnTo || "").toLowerCase() === "app";
+}
+
+/** The bridge's own callback page; it verifies the payment and then hands back to the app. */
+function buildBridgeAppCallbackUrl(params: Record<string, string | undefined>): string {
+  return buildCallbackRedirectUrl(`${window.location.origin}/payment/callback`, {
+    ...params,
+    returnTo: "app",
+  });
+}
+
+function buildMobileAppReturnUrl(params: Record<string, string | undefined>): string {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value) {
+      query.set(key, value);
+    }
+  }
+  const text = query.toString();
+  return text ? `${MOBILE_APP_CALLBACK_URL}?${text}` : MOBILE_APP_CALLBACK_URL;
+}
+
 function collectRawPayloadCandidates(initialRawPayload?: string): string[] {
   const candidates = new Set<string>();
 
@@ -241,6 +273,8 @@ export default function PaymentStartClient({
   const [errorMessage, setErrorMessage] = useState("");
   const [errorDetails, setErrorDetails] = useState("");
   const startedRef = useRef(false);
+  // Set once the payload says the mobile app opened the bridge: "back" then returns to the app.
+  const [appBackUrl, setAppBackUrl] = useState("");
 
   const resolvedFallbackUrl = useMemo(() => {
     if (fallbackUrl) {
@@ -332,6 +366,22 @@ export default function PaymentStartClient({
         }
       }
 
+      const returnToApp = isMobileAppReturn(resolvedPayload);
+      const handoffToken = String(
+        resolvedPaymentIntent.handoffToken || resolvedPayload.handoffToken || "",
+      );
+      const clinicIdForReturn = String(
+        resolvedPaymentIntent.clinicId || resolvedPayload.clinicId || "",
+      );
+      const appReturnBase = {
+        orderId: String(resolvedPaymentIntent.orderId || resolvedPayload.orderId || ""),
+        clinicId: clinicIdForReturn,
+        provider: String(resolvedPaymentIntent.provider || resolvedPayload.provider || ""),
+      };
+      if (returnToApp) {
+        setAppBackUrl(buildMobileAppReturnUrl({ ...appReturnBase, paymentStatus: "CANCELLED" }));
+      }
+
       const provider = String(resolvedPaymentIntent.provider || "").toLowerCase();
       const amount = Number(resolvedPaymentIntent.amount || resolvedPayload.amount);
       const displayAmount = String(resolvedPayload.displayAmount || "");
@@ -396,19 +446,22 @@ export default function PaymentStartClient({
             throw new Error("Cashfree checkout is not available.");
           }
 
-          const redirectTarget = buildCallbackRedirectUrl(
-            callbackUrl || resolvedFallbackUrl,
-            {
-              paymentId: orderId,
-              orderId,
-              provider,
-              clinicId: String(
-                resolvedPaymentIntent.clinicId || resolvedPayload.clinicId || "",
-              ),
-              appointmentId: resolvedPayload.appointmentId,
-              appointmentType: resolvedPayload.appointmentType,
-            },
-          );
+          const returnParams = {
+            paymentId: orderId,
+            orderId,
+            provider,
+            clinicId: String(
+              resolvedPaymentIntent.clinicId || resolvedPayload.clinicId || "",
+            ),
+            appointmentId: resolvedPayload.appointmentId,
+            appointmentType: resolvedPayload.appointmentType,
+          };
+          const redirectTarget = returnToApp
+            ? buildBridgeAppCallbackUrl({
+                ...returnParams,
+                ...(handoffToken ? { handoff_token: handoffToken } : {}),
+              })
+            : buildCallbackRedirectUrl(callbackUrl || resolvedFallbackUrl, returnParams);
           await cashfree.checkout({
             paymentSessionId,
             returnUrl: redirectTarget,
@@ -470,6 +523,19 @@ export default function PaymentStartClient({
               razorpay_order_id?: string;
               razorpay_signature?: string;
             }) => {
+              if (returnToApp) {
+                window.location.replace(
+                  buildBridgeAppCallbackUrl({
+                    paymentId: response.razorpay_payment_id,
+                    orderId: response.razorpay_order_id || orderId,
+                    provider: provider || undefined,
+                    clinicId: clinicIdForReturn,
+                    razorpaySignature: response.razorpay_signature,
+                    ...(handoffToken ? { handoff_token: handoffToken } : {}),
+                  }),
+                );
+                return;
+              }
               if (callbackUrl) {
                 const redirectTarget = buildCallbackRedirectUrl(callbackUrl, {
                   paymentId: response.razorpay_payment_id,
@@ -488,7 +554,11 @@ export default function PaymentStartClient({
                 setStatus("loading");
                 setStatusLabel("Payment cancelled. Redirecting back...");
                 setTimeout(() => {
-                  window.location.replace(resolvedFallbackUrl);
+                  window.location.replace(
+                    returnToApp
+                      ? buildMobileAppReturnUrl({ ...appReturnBase, paymentStatus: "CANCELLED" })
+                      : resolvedFallbackUrl,
+                  );
                 }, 200);
               },
             },
@@ -548,7 +618,7 @@ export default function PaymentStartClient({
           <div className="mt-3 flex justify-center">
             <button
               type="button"
-              onClick={() => window.location.replace(resolvedFallbackUrl)}
+              onClick={() => window.location.replace(appBackUrl || resolvedFallbackUrl)}
               className="rounded-xl border border-red-400/30 bg-[var(--surface)] px-4 py-2 text-sm font-medium text-[var(--danger)] transition-colors hover:bg-[var(--surface-overlay)]"
             >
               Go back to Viddhakarma

@@ -20,6 +20,8 @@ export type PaymentBridgePayload = {
   paymentSessionId?: string;
   razorpayKeyId?: string;
   paymentIntentId?: string;
+  returnTo?: string;
+  handoffToken?: string;
 };
 
 type PaymentIntentRecord = Record<string, unknown>;

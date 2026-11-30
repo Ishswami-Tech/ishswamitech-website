@@ -34,7 +34,15 @@ export async function POST(request: Request) {
     );
   }
 
-  if (!payload.clinicId || !payload.appointmentId) {
+  // A prebuilt intent (the order already exists at the gateway, e.g. from the mobile app) can be for
+  // an invoice, plan or prescription too; only payloads the bridge must turn into orders need an
+  // appointment.
+  const hasPaymentTarget = Boolean(
+    payload.appointmentId ||
+      (isPrebuiltPaymentIntent(payload) &&
+        (payload.invoiceId || payload.subscriptionId || payload.prescriptionId)),
+  );
+  if (!payload.clinicId || !hasPaymentTarget) {
     return NextResponse.json(
       {
         success: false,

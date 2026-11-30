@@ -3,7 +3,24 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
 
-type CallbackState = "verifying" | "error";
+type CallbackState = "verifying" | "error" | "app";
+
+/**
+ * The mobile app's return link. Fixed here and never read from the request, so this page cannot be
+ * used to redirect to an arbitrary address. The app checks the payment with its backend itself.
+ */
+const MOBILE_APP_CALLBACK_URL = "healthcaremobile://payment/callback";
+
+function buildMobileAppReturnUrl(params: Record<string, string>): string {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value) {
+      query.set(key, value);
+    }
+  }
+  const text = query.toString();
+  return text ? `${MOBILE_APP_CALLBACK_URL}?${text}` : MOBILE_APP_CALLBACK_URL;
+}
 
 function normalizeBaseUrl(rawUrl: string, fallback: string): string {
   const value = (rawUrl || fallback || "").trim().replace(/\/+$/u, "");
@@ -16,6 +33,9 @@ export default function PaymentCallbackClient({ queryString }: { queryString: st
   const startedRef = useRef(false);
 
   const query = useMemo(() => new URLSearchParams(queryString), [queryString]);
+  // The mobile app opened the bridge: hand the result back to the app instead of the website.
+  const returnToApp = query.get("returnTo") === "app";
+  const [appReturnUrl, setAppReturnUrl] = useState("");
 
   const buildSuccessRedirectUrl = (params: {
     appointmentType: string;
@@ -74,11 +94,24 @@ export default function PaymentCallbackClient({ queryString }: { queryString: st
       const orderId = query.get("orderId") || "";
       const paymentId = query.get("paymentId") || orderId;
       const provider = query.get("provider") || "cashfree";
+
+      // Back to the app. Chrome may block an app link opened without a tap, so the page also
+      // shows a "Return to app" button; closing the tab works too (the app checks its backend).
+      const goToApp = (paymentStatus: "SUCCESS" | "PENDING" | "FAILED") => {
+        const target = buildMobileAppReturnUrl({ orderId, clinicId, provider, paymentId, paymentStatus });
+        setAppReturnUrl(target);
+        setState("app");
+        window.location.replace(target);
+      };
       const appointmentId = query.get("appointmentId") || "";
       const appointmentType = query.get("appointmentType") || "";
       const handoffToken = query.get("handoff_token") || "";
 
       if (!handoffToken && (!clinicId || !orderId)) {
+        if (returnToApp) {
+          goToApp("FAILED");
+          return;
+        }
         setState("error");
         return;
       }
@@ -163,6 +196,10 @@ export default function PaymentCallbackClient({ queryString }: { queryString: st
         }
 
         const responseBody = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+        if (returnToApp) {
+          goToApp(responseBody.success === true ? "SUCCESS" : "PENDING");
+          return;
+        }
         if (handoffToken && callbackPath.includes("handoff")) {
           const isSuccessful = responseBody.success === true;
           if (!isSuccessful) {
@@ -198,12 +235,17 @@ export default function PaymentCallbackClient({ queryString }: { queryString: st
           window.location.replace(targetUrl.toString());
         }
       } catch {
+        if (returnToApp) {
+          // Not confirmed here; the app asks its backend again on its own result screen.
+          goToApp("PENDING");
+          return;
+        }
         setState("error");
       }
     };
 
     void run();
-  }, [fallbackRedirectUrl, query]);
+  }, [fallbackRedirectUrl, query, returnToApp]);
 
   useEffect(() => {
     if (state !== "error") {
@@ -227,7 +269,19 @@ export default function PaymentCallbackClient({ queryString }: { queryString: st
 
   return (
     <div className="flex min-h-[70vh] items-center justify-center px-4 py-16">
-      {state === "verifying" ? (
+      {state === "app" ? (
+        <div className="flex max-w-sm flex-col items-center gap-4 text-center">
+          <p className="text-sm text-[var(--text-muted,inherit)]">
+            Payment step finished. Returning you to the app…
+          </p>
+          <a
+            href={appReturnUrl || MOBILE_APP_CALLBACK_URL}
+            className="rounded-xl bg-[var(--success)] px-5 py-2.5 text-sm font-semibold text-white"
+          >
+            Return to app
+          </a>
+        </div>
+      ) : state === "verifying" ? (
         <div className="flex flex-col items-center gap-4 text-center">
           <Loader2 className="h-7 w-7 animate-spin text-[var(--success)]" />
         </div>
